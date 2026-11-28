@@ -50,12 +50,20 @@ def main():
     mode.add_argument("--weights-only", action="store_true", help="New stage (default for --checkpoint)")
     mode.add_argument("--resume", action="store_true", help="Restore optimizer, TF scheduler, split and counters")
     parser.add_argument("--epochs", type=int, help="Total epochs in this stage, including completed ones on resume")
+    parser.add_argument("--ar-validation", choices=["all", "subset"],
+                        help="Autoregressive validation over all examples or a fixed subset")
+    parser.add_argument("--ar-val-samples", type=int, default=32,
+                        help="Subset size when --ar-validation subset (default: 32)")
     args = parser.parse_args()
     if (args.resume or args.weights_only) and args.checkpoint is None:
         parser.error("--resume / --weights-only require --checkpoint")
     import hyperparams_transformer as hp
     values = json.loads(args.config.read_text()) if args.config else {}
     configure_experiment(hp, values, args.experiment)
+    if args.ar_validation is not None:
+        if args.ar_val_samples < 1:
+            parser.error("--ar-val-samples must be positive")
+        hp.autoregressive_val_samples = -1 if args.ar_validation == "all" else args.ar_val_samples
     if args.checkpoint is not None:
         hp.resume_transformer_tacotron_path = str(args.checkpoint)
         hp.resume_weights_only = not args.resume

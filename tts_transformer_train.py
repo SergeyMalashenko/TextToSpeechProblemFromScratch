@@ -487,9 +487,13 @@ def train_one_step(model: nn.Module, criterion: Tacotron2Loss, optimizer: torch.
     scaler.scale(losses["loss"]).backward()
     scaler.unscale_(optimizer)
     gradient_norms = component_gradient_norms(unwrap_model(model))
-    nn.utils.clip_grad_norm_(model.parameters(), get_clip_grad_norm())
+    total_grad_norm = nn.utils.clip_grad_norm_(model.parameters(), get_clip_grad_norm())
+    scale_before_step = scaler.get_scale()
     scaler.step(optimizer)
     scaler.update()
+    # A finite forward loss does not guarantee finite FP16 gradients. GradScaler
+    # can skip the optimizer step; expose this instead of silently counting batches.
+    step_skipped = scaler.get_scale() < scale_before_step
 
     metrics = {
         "loss": float(losses["loss"].item()),
@@ -499,6 +503,9 @@ def train_one_step(model: nn.Module, criterion: Tacotron2Loss, optimizer: torch.
         "mel_before_loss": float(losses["mel_before_loss"].item()),
         "mel_after_loss": float(losses["mel_after_loss"].item()),
         "guided_attn_weight": float(guided_attn_weight),
+        "grad_norm_total": float(total_grad_norm.item()),
+        "amp_scale": float(scaler.get_scale()),
+        "optimizer_step_skipped": float(step_skipped),
     }
     valid_frames = int(outputs["sampling_valid_frames"].sum().item())
     teacher_frames = int(outputs["sampling_teacher_frames"].sum().item())
@@ -580,6 +587,10 @@ def compute_autoregressive_metrics(
             "ar_generated_frames": float(generated_frames),
             "ar_target_frames": float(target_frames),
             "ar_length_ratio": float(generated_frames / max(1, target_frames)),
+            "ar_absolute_length_error": float(abs(generated_frames / max(1, target_frames) - 1)),
+            "ar_stopped_by_gate": float(stopped_by_gate),
+            "ar_short_generation_rate": float(generated_frames < 0.8 * target_frames),
+            "ar_long_generation_rate": float(generated_frames > 1.2 * target_frames),
             "ar_gate_last_prob": float(torch.sigmoid(gate[-1]).item()) if gate.numel() > 0 else 0.0,
             **compute_attention_path_metrics(alignments[:, :text_length]),
             "ar_hit_max_steps": float(generated_frames >= int(hp.max_decoder_steps) and not stopped_by_gate),
@@ -598,18 +609,13 @@ def validate(model: nn.Module, criterion: Tacotron2Loss, dataloader: DataLoader,
     n_batches = 0
     total_frames = 0
     mel_loss_sums = defaultdict(float)
-    autoregressive_batches = []
+    autoregressive_totals = defaultdict(float)
+    autoregressive_count = 0
+    autoregressive_limit = int(hp_get("autoregressive_val_samples", 4))
     sampling_loss_totals = defaultdict(float)
 
     for batch_index, batch in enumerate(tqdm(dataloader, desc="validation", leave=False)):
         batch = move_batch_to_device(batch, device)
-        for index in range(batch["text"].size(0)):
-            if len(autoregressive_batches) >= int(hp_get("autoregressive_val_samples", 4)):
-                break
-            autoregressive_batches.append({
-                key: batch[key][index:index + 1].detach().cpu()
-                for key in ("text", "text_lengths", "output_lengths")
-            })
         with torch.amp.autocast(amp_device_type, enabled=torch.cuda.is_available()):
             outputs = model(
                 text=batch["text"],
@@ -667,6 +673,18 @@ def validate(model: nn.Module, criterion: Tacotron2Loss, dataloader: DataLoader,
             mel_loss_sums[key] += metrics[key] * frames
         total_frames += frames
         n_batches += 1
+        # Stream one utterance at a time: inference sees only text; target length
+        # is used afterwards for diagnostics. Never retain the whole set on GPU.
+        for index in range(batch["text"].size(0)):
+            if autoregressive_limit >= 0 and autoregressive_count >= autoregressive_limit:
+                break
+            sample = {key: batch[key][index:index + 1] for key in
+                      ("text", "text_lengths", "output_lengths")}
+            ar_metrics = compute_autoregressive_metrics(model, sample, device)
+            for key, value in ar_metrics.items():
+                autoregressive_totals[key] += value
+            autoregressive_count += 1
+
 
     if n_batches == 0:
         model.train()
@@ -675,10 +693,9 @@ def validate(model: nn.Module, criterion: Tacotron2Loss, dataloader: DataLoader,
     for key, value in mel_loss_sums.items():
         metrics[key] = value / max(1, total_frames)
     metrics["loss"] = metrics["mel_loss"] + metrics["gate_loss"] + guided_attn_weight * metrics["attn_loss"]
-    if autoregressive_batches:
-        metrics.update(average_metric_dict([
-            compute_autoregressive_metrics(model, batch, device) for batch in autoregressive_batches
-        ]))
+    if autoregressive_count:
+        metrics.update({key: value / autoregressive_count for key, value in autoregressive_totals.items()})
+    metrics["ar_evaluated_samples"] = float(autoregressive_count)
     metrics["teacher_forced_loss"] = metrics["loss"]
     if sampling_validation:
         metrics["scheduled_sampling_loss"] = (sampling_loss_totals["mel_loss"] / max(1, total_frames)
@@ -912,7 +929,10 @@ def main() -> None:
             f"gaw={train_metrics['guided_attn_weight']:.3f} "
             f"lr={current_lr:.2e} "
             f"tf={train_metrics['teacher_forcing_ratio']:.3f} "
-            f"effective_tf={train_metrics['effective_teacher_forcing_ratio']:.3f}"
+            f"effective_tf={train_metrics['effective_teacher_forcing_ratio']:.3f} "
+            f"grad={train_metrics['grad_norm_total']:.3e} "
+            f"skip={train_metrics['optimizer_step_skipped']:.3f} "
+            f"scale={scaler.get_scale():.0f}"
         )
 
         for key, value in train_metrics.items():
@@ -943,9 +963,12 @@ def main() -> None:
                 f"melE={val_metrics['mel_after_energy']:.4f} "
                 f"gaw={val_metrics['guided_attn_weight']:.3f} "
                 f"acc={val_metrics['accuracy']:.4f} "
-                f"ar_len={val_metrics['ar_length_ratio']:.3f} "
-                f"ar_cov={val_metrics['ar_text_coverage']:.3f} "
-                f"ar_back={val_metrics['ar_backward_jump_rate']:.3f}"
+                f"ar_len={val_metrics.get('ar_length_ratio', 0):.3f} "
+                f"ar_cov={val_metrics.get('ar_text_coverage', 0):.3f} "
+                f"ar_back={val_metrics.get('ar_backward_jump_rate', 0):.3f} "
+                f"ar_n={int(val_metrics['ar_evaluated_samples'])} "
+                f"ar_len_err={val_metrics.get('ar_absolute_length_error', 0):.3f} "
+                f"ar_limit={val_metrics.get('ar_hit_max_steps', 0):.3f}"
             )
 
             # Use the same mel objective even while the guided-attention weight changes.

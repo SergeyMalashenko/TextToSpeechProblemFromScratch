@@ -17,7 +17,7 @@ from tts_transformer_sampling import (
     TeacherForcingScheduler, mix_decoder_inputs, build_optimizer_groups,
     component_modules, set_frozen_eval, optimizer_group_layout,
 )
-from tts_transformer_experiment import configure_experiment
+from tts_transformer_finetune import configure_experiment
 
 
 class SmallTransformerTest(unittest.TestCase):
@@ -215,6 +215,43 @@ class SmallTransformerTest(unittest.TestCase):
         loss.backward()
         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all() for p in self.model.parameters()))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_trainer_updates_weights_and_reports_amp_skips(self):
+        self.model.cuda()
+        for ratio in (1.0, 0.5):
+            with self.subTest(ratio=ratio):
+                optimizer = torch.optim.AdamW(build_optimizer_groups(self.model, 5e-5))
+                scaler = torch.amp.GradScaler("cuda", init_scale=1024)
+                old = {name: p.detach().clone() for name, p in self.model.named_parameters()}
+                executed = []
+                handle = optimizer.register_step_post_hook(lambda *args: executed.append(1))
+                try:
+                    _, metrics = trainer.train_one_step(
+                        self.model, Tacotron2Loss(), optimizer, scaler, self.batch,
+                        torch.device("cuda"), "cuda", 2.0, teacher_forcing_ratio=ratio)
+                finally:
+                    handle.remove()
+                self.assertEqual(executed, [1])
+                self.assertEqual(metrics["optimizer_step_skipped"], 0)
+                self.assertGreater(metrics["grad_norm_total"], 0)
+                self.assertTrue(any(not torch.equal(old[name], p) for name, p in self.model.named_parameters()))
+
+        # Negative control: finite forward loss, deliberately overflowing gradient.
+        optimizer = torch.optim.AdamW(build_optimizer_groups(self.model, 5e-5))
+        scaler = torch.amp.GradScaler("cuda", init_scale=1024)
+        old = {name: p.detach().clone() for name, p in self.model.named_parameters()}
+        hook = self.model.decoder.mel_projection.weight.register_hook(
+            lambda grad: torch.full_like(grad, float("inf")))
+        try:
+            _, metrics = trainer.train_one_step(
+                self.model, Tacotron2Loss(), optimizer, scaler, self.batch,
+                torch.device("cuda"), "cuda", 2.0)
+        finally:
+            hook.remove()
+        self.assertEqual(metrics["optimizer_step_skipped"], 1)
+        self.assertEqual(metrics["amp_scale"], 512)
+        self.assertTrue(all(torch.equal(old[name], p) for name, p in self.model.named_parameters()))
+
     def test_validation_keeps_tf_and_sampling_losses_separate(self):
         with patch.object(hp, "autoregressive_val_samples", 0):
             torch.manual_seed(31)
@@ -233,6 +270,20 @@ class SmallTransformerTest(unittest.TestCase):
             equal = trainer.validate(self.model, Tacotron2Loss(), [self.batch], torch.device("cpu"), "cpu", 1.0,
                                      teacher_forcing_ratio=1.0, sampling_validation=True)
             self.assertEqual(equal["teacher_forced_loss"], equal["scheduled_sampling_loss"])
+
+    def test_autoregressive_validation_covers_all_or_requested_subset(self):
+        for limit, expected in [(-1, 4), (3, 3), (0, 0)]:
+            with self.subTest(limit=limit), patch.object(hp, "autoregressive_val_samples", limit), \
+                 patch.object(trainer, "compute_autoregressive_metrics", return_value={
+                     "ar_text_coverage": 0.8, "ar_backward_jump_rate": 0.01,
+                     "ar_length_ratio": 1.0}) as infer:
+                metrics = trainer.validate(self.model, Tacotron2Loss(), [self.batch, self.batch],
+                                           torch.device("cpu"), "cpu", 1.0)
+                self.assertEqual(infer.call_count, expected)
+                self.assertEqual(metrics["ar_evaluated_samples"], expected)
+                for call in infer.call_args_list:
+                    self.assertEqual(set(call.args[1]), {"text", "text_lengths", "output_lengths"})
+                    self.assertEqual(call.args[1]["text"].size(0), 1)
 
     def test_old_optimizer_requires_explicit_weights_only(self):
         old_optimizer = torch.optim.AdamW(self.model.parameters())
@@ -277,6 +328,20 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "weights-only"):
                 TeacherForcingScheduler(config).load_state_dict(original.state_dict())
         self.assertEqual(TeacherForcingScheduler({"enabled": False}).get_ratio(100, 10000), 1)
+
+    def test_155_epoch_config_uses_exact_fifteen_epoch_steps(self):
+        import json
+        path = Path(__file__).resolve().parents[1] / "configs/transformer_finetune_155epochs.json"
+        config = json.loads(path.read_text())
+        self.assertEqual(config["epochs"], 155)
+        scheduler = TeacherForcingScheduler(config["scheduled_sampling"])
+        for epoch in range(155):
+            expected = 1.0 if epoch < 5 else round(0.9 - 0.1 * ((epoch - 5) // 15), 1)
+            self.assertAlmostEqual(scheduler.get_ratio(epoch, epoch * 268), expected)
+        restored = TeacherForcingScheduler(config["scheduled_sampling"])
+        restored.load_state_dict(scheduler.state_dict())
+        self.assertEqual(restored.get_ratio(140, 0), 0.0)
+        self.assertEqual(restored.get_ratio(1000, 0), 0.0)
 
     def test_invalid_configuration_is_rejected(self):
         for schedule in ({"type": "unknown"}, {"type": "constant", "value": 2},

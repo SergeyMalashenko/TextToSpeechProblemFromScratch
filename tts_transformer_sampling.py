@@ -49,12 +49,12 @@ class TeacherForcingScheduler:
         if schedule.get("unit", "epoch") not in {"epoch", "step"}:
             raise ValueError("TF scheduler unit must be epoch or step")
         kind = schedule.get("type", "constant")
-        if kind not in {"constant", "linear", "exponential", "inverse_sigmoid", "piecewise_linear"}:
+        if kind not in {"constant", "linear", "exponential", "inverse_sigmoid", "piecewise_linear", "piecewise_constant"}:
             raise ValueError(f"Unknown TF scheduler: {kind}")
         for key in ("value", "start", "end"):
             if key in schedule and not 0 <= float(schedule[key]) <= 1:
                 raise ValueError(f"TF scheduler {key} must be in [0, 1]")
-        if kind == "piecewise_linear":
+        if kind in {"piecewise_linear", "piecewise_constant"}:
             points = schedule.get("points", [])
             if not points or float(points[0][0]) != 0:
                 raise ValueError("Piecewise schedule must start at position 0")
@@ -87,6 +87,12 @@ class TeacherForcingScheduler:
         elif kind == "inverse_sigmoid":
             k = float(s.get("k", 10))
             value = end if x / k > 700 else end + (start - end) * (k + 1) / (k + math.exp(x / k))
+        elif kind == "piecewise_constant":
+            value = float(s["points"][0][1])
+            for position, ratio in s["points"]:
+                if x < position:
+                    break
+                value = float(ratio)
         else:
             points = s["points"]
             value = float(points[-1][1])

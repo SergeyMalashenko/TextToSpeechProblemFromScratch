@@ -15,7 +15,7 @@ attention alignments, and can be used with the same synthesis backends.
 | Model | Main idea | Entry points | Configuration |
 | --- | --- | --- | --- |
 | RNN Tacotron2 | Classic autoregressive Tacotron2 with recurrent decoder and location-sensitive attention. | `tts_rnn_train.py`, `tts_rnn_synthesis.py` | `hyperparams_rnn.py` |
-| Transformer Tacotron | Tacotron-style encoder/decoder with separate Transformer decoder layers, SwiGLU FFN, and configurable self-attention positional encoding. | `tts_transformer_train.py`, `tts_transformer_synthesis.py` | `hyperparams_transformer.py` |
+| Transformer Tacotron | Tacotron-style encoder/decoder with separate Transformer decoder layers, SwiGLU FFN, and configurable self-attention positional encoding. | `tts_transformer_train.py`, `tts_transformer_finetune.py`, `tts_transformer_synthesis.py` | `hyperparams_transformer.py` |
 | Mamba3 Tacotron-style model | Mamba3-based acoustic model for comparison with the RNN and Transformer paths. | `tts_mamba_train.py`, `tts_mamba_synthesis.py` | `hyperparams_mamba.py` |
 
 ### Vocoders and waveform reconstruction
@@ -57,6 +57,11 @@ Current Transformer behavior:
 - `hyperparams_mel2mag.py` - MelToMag settings
 - `hyperparams_hifigan.py` - HiFi-GAN vocoder settings
 - `hyperparams_diffusion_vocoder.py` - diffusion vocoder settings
+- `configs/transformer_finetune.json` - 60-epoch fine-tuning configuration
+- `configs/transformer_finetune_155epochs.json` - 155-epoch stepped TF configuration
+
+JSON configurations are applied by `tts_transformer_finetune.py` before importing
+model/trainer modules. Direct `tts_transformer_train.py` uses Python hyperparameters.
 
 ## Data Preparation
 
@@ -96,6 +101,21 @@ python tts_transformer_train.py
 tensorboard --logdir ./outputs/logs/transformer
 ```
 
+The default `hyperparams_transformer.py` disables scheduled sampling and does not
+specify a resume checkpoint: this command starts ordinary full-TF training from
+scratch. To fine-tune an existing model with the 155-epoch schedule:
+
+```bash
+python tts_transformer_finetune.py \
+  --config configs/transformer_finetune_155epochs.json \
+  --checkpoint /path/to/original_checkpoint.pth.tar --weights-only \
+  --ar-validation all
+```
+
+Use `--ar-validation subset --ar-val-samples 32` for a shorter AR evaluation.
+`--weights-only` starts a new stage; `--resume` restores the existing stage.
+See the fine-tuning and validation sections below for details.
+
 ### Mamba3 Tacotron-Style Model
 
 ```bash
@@ -103,17 +123,22 @@ python tts_mamba_train.py
 tensorboard --logdir ./outputs/logs/mamba
 ```
 
-RNN, Transformer, and Mamba training scripts use the same external workflow:
+Training artifacts use the following roots:
 
 ```text
 outputs/
-  checkpoints/{rnn,transformer,mamba,mel2mag,vocoder,hifigan}/
-  logs/{rnn,transformer,mamba}/
-  samples/{rnn,transformer,mamba}/
+  checkpoints/{rnn,transformer,mamba,mel2mag,hifigan,diffusion_vocoder}/
+  logs/{rnn,transformer,mamba,mel2mag,hifigan,diffusion_vocoder}/
+  samples/{rnn,transformer,mamba,mel2mag,hifigan,diffusion_vocoder}/
   synthesis/{model}_{backend}/
 ```
 
-All three acoustic trainers print aligned epoch summaries:
+Transformer checkpoints and samples have an additional run-name subdirectory;
+its TensorBoard directory has the same run name. Other trainers use their own
+configured directories.
+
+The acoustic trainers share these core epoch-summary fields (additional
+Transformer fields include TF ratios, gradient/AMP diagnostics and AR sample count):
 
 ```text
 [TRAIN epoch=N] loss=... mel=... gate=... attn=... sharp=... melE=... gaw=... lr=...
@@ -240,6 +265,13 @@ python tts_mamba_synthesis.py \
   Unidecode, inflect, TensorBoard, and optionally `mamba-ssm`.
 - Mamba synthesis requires a `mamba-ssm` build that provides Mamba3.
 - HiFi-GAN training uses the repository's current experimental vocoder path.
+- On the development machine, use the existing `work` environment (`conda activate
+  work`). GPU tests require CUDA device access; a sandbox may hide an available GPU.
+- Feature preparation skips existing feature pairs. If audio settings change,
+  regenerate the features rather than mixing old and new settings.
+- Synthesis comparisons should use the same vocoder checkpoint and input text.
+  Save WAV/attention/gate from the same invocation. Prenet retains inference dropout,
+  so repeat trials; equal peak normalization does not ensure equal perceived loudness.
 
 ## MelToMag residual model
 
@@ -298,18 +330,20 @@ Correctness checks are kept in the existing scripts:
   `ar_final_position_ratio` separately reports how far the path reached;
   `ar_forward_skip_rate` reports jumps over positions. These are attention-path
   diagnostics, not pronunciation or intelligibility scores.
-- Up to `autoregressive_val_samples` fixed validation examples are decoded with a
-  local seed. Prenet's existing inference dropout is preserved. Validation mel
+- `autoregressive_val_samples` controls fixed AR validation examples: positive
+  values cap the count, -1 evaluates all examples, and 0 disables AR diagnostics.
+  Decoding uses a local seed. Prenet's existing inference dropout is preserved. Validation mel
   losses are weighted by valid frames; other logged metrics are batch averages.
 - The bucket sampler receives the epoch number, so its order changes each epoch.
 
 Each training invocation creates matching run subdirectories under Transformer
 logs, checkpoints, and samples. `config.json` and `split.json` are written beside
 TensorBoard logs. `transformer_last.pth.tar` is saved every epoch;
-`transformer_best.pth.tar` selects the lowest validation `mel_after_loss` in this
-invocation, independently of the changing guided-attention weight. The final epoch
+`transformer_best.pth.tar` selects the lowest teacher-forced validation
+`mel_after_loss` (with the previous best score restored on full resume), independently of the changing guided-attention weight. The final epoch
 is always validated and saved. A resumed invocation gets a separate run directory;
-resume is not promised to reproduce dropout RNG bit for bit.
+full resume restores RNG states, but bitwise equivalence across different
+hardware, library versions or changed training settings is not guaranteed.
 
 New checkpoints include model configuration, checked against
 `hyperparams_transformer.py` during resume and synthesis, allowing changes to
@@ -318,9 +352,9 @@ accepted for compatibility with DataParallel checkpoints. Older checkpoints with
 configuration remain loadable with matching current hyperparameters. Synthesis
 requires matching parameter keys by default; `--allow_partial` explicitly permits
 missing/unexpected keys and emits a warning. `--sr` now resamples the waveform.
-For example, use `--transformer_ckpt
-./outputs/checkpoints/transformer/transformer_RUN/transformer_best.pth.tar` with the
-actual run directory printed by training. Alternatively, `restore_transformer_epoch`
+For example, pass `--transformer_ckpt` followed by
+`./outputs/checkpoints/transformer/transformer_RUN/transformer_best.pth.tar`, replacing
+`transformer_RUN` with the actual directory printed by training. Alternatively, `restore_transformer_epoch`
 selects the matching numbered checkpoint in the checkpoint root or a single run
 subdirectory; if multiple runs match, pass `--transformer_ckpt` explicitly.
 
@@ -403,6 +437,7 @@ Schedules support `unit: "epoch"` or `"step"` (completed training-batch count):
 | `exponential` | `start`, `end`, `decay_rate` | `end + (start-end) * decay_rate**position` |
 | `inverse_sigmoid` | `start`, `end`, `k` | `end + (start-end)*(k+1)/(k+exp(position/k))` |
 | `piecewise_linear` | `points` | Interpolate points; hold final value afterwards |
+| `piecewise_constant` | `points` | Hold each value until the next boundary |
 
 The inverse sigmoid is normalized to begin at `start`. By default, nonconstant
 schedules use `start=1`, `end=0.2`; see the helper for other defaults.
@@ -430,10 +465,10 @@ checkpoint and shared JSON configuration. Replace this example checkpoint path:
 ```bash
 BASE_CKPT=./outputs/checkpoints/transformer/transformer_RUN/transformer_best.pth.tar
 
-python tts_transformer_experiment.py --config configs/transformer_finetune.json \
+python tts_transformer_finetune.py --config configs/transformer_finetune.json \
   --experiment baseline --checkpoint "$BASE_CKPT" --weights-only
 
-python tts_transformer_experiment.py --config configs/transformer_finetune.json \
+python tts_transformer_finetune.py --config configs/transformer_finetune.json \
   --experiment ss2 --checkpoint "$BASE_CKPT" --weights-only
 ```
 
@@ -459,7 +494,7 @@ To continue the same stage with its optimizer, TF schedule, split, best score an
 RNG states, use the same configuration/preset and its last checkpoint:
 
 ```bash
-python tts_transformer_experiment.py --config configs/transformer_finetune.json \
+python tts_transformer_finetune.py --config configs/transformer_finetune.json \
   --experiment ss2 --checkpoint ./outputs/checkpoints/transformer/transformer_SS2_RUN/transformer_last.pth.tar \
   --resume --epochs 90
 ```
@@ -493,8 +528,79 @@ python -m unittest discover -s tests -v
 
 Tests cover ratios 0/1, frame-wise masking, shifts, GO/padding, detached first-pass
 predictions, shared decoder/memory, encoder/decoder gradients, frozen parameters
-and buffers, optimizer coverage, LR multipliers, all five TF schedules, CPU AMP,
+and buffers, optimizer coverage, LR multipliers, all six TF schedules, CPU AMP,
 causal attention in both positional modes, separated validation, legacy weights,
-unchanged inference, and save/resume of the actual trainer. A CUDA FP16 test runs
-when a GPU is available. Quality and robustness still require real training and
+unchanged inference, complete/subset AR validation, and save/resume of the actual
+trainer. CUDA tests check FP16, real optimizer updates and detection of AMP-skipped
+steps when a GPU is available. Quality and robustness still require real training and
 listening; two-pass validation is not a substitute for autoregressive evaluation.
+
+## Verify that training updates model weights
+
+A nearly constant rounded epoch loss does not prove that training has stopped.
+`train/grad_norm_total`, `train/amp_scale`, and `train/optimizer_step_skipped` expose
+AMP behavior. The epoch summary prints `skip` as the fraction of skipped optimizer
+steps: 0 means none, 1 means every step was skipped. This matters because a finite
+forward loss can still produce overflowing FP16 gradients. Existing running
+processes need not be restarted merely to audit their saved checkpoints:
+
+```bash
+python scripts/compare_transformer_checkpoints.py /path/to/earlier.pth.tar /path/to/later.pth.tar
+```
+
+The script compares actual weight tensors by component, separately from BatchNorm
+buffers, and reports saved Adam step counters and AMP scales. Increasing
+`global_step` alone proves only that batches were processed. Parameter differences
+prove weight changes, not improved speech quality. The new runtime metrics become
+available on the next training-process start; they do not modify the optimizer,
+loss, learning-rate schedule, or AMP skip behavior.
+
+## Full autoregressive validation during experiments
+
+Add `--ar-validation all` to `tts_transformer_finetune.py` to generate every
+validation utterance from text alone. Use `--ar-validation subset --ar-val-samples 32`
+for a bounded diagnostic run. Existing commands keep their configured subset size.
+In JSON, `autoregressive_val_samples: -1` selects all; 0 disables AR diagnostics.
+Teacher-forced and optional scheduled-sampling losses remain separate.
+
+AR evaluation streams individual utterances and reports the evaluated count,
+mean absolute length-ratio error, gate-stop rate, max-step termination rate,
+and fractions shorter than 80% / longer than 120% of reference length. The latter
+are duration diagnostics, not proven truncation/repetition or word-error rates.
+Targets are never decoder inputs in AR evaluation. Attention-path statistics do
+not certify pronunciation; WAV listening/ASR is still required for word omissions.
+Full AR validation is much slower than teacher-forced validation and runs at the
+configured `val_every_epoch` interval. Checkpoint selection remains TF mel-after L1.
+
+## Fine-tuning for 155 epochs with stepped teacher forcing
+
+`configs/transformer_finetune_155epochs.json` uses `piecewise_constant` sampling:
+TF is 1.0 on epochs 1–5, 0.9 on 6–20, 0.8 on 21–35, then decreases by 0.1
+at each 15-epoch boundary, ending at 0.0 on epochs 141–155. Schedule coordinates
+are zero-based; no interpolation occurs between points. Other settings are copied
+from the shared fine-tuning configuration (base LR 3.75e-5, five LR warmup epochs,
+all components trainable with LR multipliers 1.0).
+
+| Completed-stage epoch range (one based) | TF ratio |
+| --- | --- |
+| 1–5 | 1.0 |
+| 6–20 | 0.9 |
+| 21–35 | 0.8 |
+| 36–50 | 0.7 |
+| 51–65 | 0.6 |
+| 66–80 | 0.5 |
+| 81–95 | 0.4 |
+| 96–110 | 0.3 |
+| 111–125 | 0.2 |
+| 126–140 | 0.1 |
+| 141–155 | 0.0 |
+
+```bash
+python tts_transformer_finetune.py --config configs/transformer_finetune_155epochs.json \
+  --checkpoint /path/to/original_checkpoint.pth.tar --weights-only
+```
+
+Optionally add `--experiment ss2` for encoder/embedding LR multipliers 0.1, or
+`--ar-validation all` for full autoregressive validation. Even at TF=0, training
+uses two-pass sampling, not fully autoregressive rollout. Old configurations and
+checkpoints keep their original schedules; start this schedule as a new stage.
