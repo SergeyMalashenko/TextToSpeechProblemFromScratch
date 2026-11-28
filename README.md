@@ -572,6 +572,26 @@ not certify pronunciation; WAV listening/ASR is still required for word omission
 Full AR validation is much slower than teacher-forced validation and runs at the
 configured `val_every_epoch` interval. Checkpoint selection remains TF mel-after L1.
 
+## Guided attention during fine-tuning
+
+Both fine-tuning JSON configurations explicitly set guided attention independently
+of the defaults used by `tts_transformer_train.py`:
+
+```json
+"guided_attn_weight_start": 2.0,
+"guided_attn_weight_end": 0.8,
+"guided_attn_warmup_epochs": 50,
+"guided_attn_decay_epochs": 300,
+"guided_attn_sigma": 0.45
+```
+
+`gaw` is the guided-attention loss weight: it stays at the start value during
+warmup, then follows a cosine decay to the end value. `sigma` controls the width
+of the allowed diagonal attention band. These explicit values preserve the
+previous fine-tuning behavior. Set both weights to 0.0 to disable the loss
+contribution, or set equal weights to keep it constant. Configuration is read
+at process startup; editing JSON does not affect a running experiment.
+
 ## Fine-tuning for 155 epochs with stepped teacher forcing
 
 `configs/transformer_finetune_155epochs.json` uses `piecewise_constant` sampling:
