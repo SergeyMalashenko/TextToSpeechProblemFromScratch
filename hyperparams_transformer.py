@@ -12,8 +12,9 @@ epochs = 500
 # The previous conservative run used lr=1e-4 and improved very slowly.
 # This is still far below the original aggressive lr=1.5e-3.
 #lr = 1.5e-4
-lr = 3.5e-4
+#lr = 3.5e-4
 #lr = 4.0e-4
+lr = 5e-4
 
 batch_size = 48
 
@@ -33,7 +34,7 @@ postnet_embedding_dim = 512
 postnet_kernel_size = 5
 postnet_n_convolutions = 5
 
-max_decoder_steps = 1000
+max_decoder_steps = 2000
 
 # More permissive than 0.9. If synthesis stops too early, increase to 0.8.
 gate_threshold = 0.7
@@ -98,8 +99,8 @@ checkpoint_every_epoch = 25
 # Previous logs showed attn_loss ~= 1e-4 and sharpness ~= 0.10-0.11.
 # Therefore we keep guided attention pressure high for longer instead of
 # decaying it too quickly.
-guided_attn_weight_start = 2.0
-guided_attn_weight_end = 0.8
+guided_attn_weight_start = 5.0
+guided_attn_weight_end = 0.5
 guided_attn_warmup_epochs = 50
 guided_attn_decay_epochs = 300
 

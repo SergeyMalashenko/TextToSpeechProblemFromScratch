@@ -151,7 +151,8 @@ class Prenet(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for linear in self.layers:
-            x = F.dropout(F.relu(linear(x)), p=0.5, training=not getattr(self, "frozen", False))
+            #x = F.dropout(F.relu(linear(x)), p=0.5, training=not getattr(self, "frozen", False))
+            x = F.dropout(F.relu(linear(x)), p=0.5)
         return x
 
 
