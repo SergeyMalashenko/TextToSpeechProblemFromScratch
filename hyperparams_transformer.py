@@ -26,13 +26,13 @@ num_workers = 16
 # Transformer Tacotron model
 # =============================================================================
 
-symbols_embedding_dim = 512
+symbols_embedding_dim = 256
 
 prenet_dims = [256, 256]
 
-postnet_embedding_dim = 512
+postnet_embedding_dim = 256
 postnet_kernel_size = 5
-postnet_n_convolutions = 5
+postnet_n_convolutions = 3
 
 max_decoder_steps = 2000
 
@@ -41,8 +41,8 @@ max_decoder_steps = 2000
 # quarters decoder self-attention work compared to r=1.
 outputs_per_step = 3
 
-# More permissive than 0.9. If synthesis stops too early, increase to 0.8.
-gate_threshold = 0.7
+# Slim model gate peaks are softer; 0.7 let "Good morning, everyone." run away.
+gate_threshold = 0.6
 
 transformer_d_model = 256
 transformer_nhead = 4
