@@ -267,34 +267,28 @@ def compute_gate_metrics(gate_logits: torch.Tensor, gate_target: torch.Tensor, o
 
 @torch.no_grad()
 def compute_attention_metrics(alignments: torch.Tensor, text_lengths: torch.Tensor, mel_lengths: torch.Tensor, eps: float = 1e-8) -> Dict[str, float]:
-    total_entropy = 0.0
-    total_peak = 0.0
-    total_diag_mass = 0.0
-    total_frames = 0
+    A = alignments.float()
+    B, T, N = A.shape
+    device = A.device
 
-    for b in range(alignments.size(0)):
-        t_len = int(mel_lengths[b].item())
-        n_len = int(text_lengths[b].item())
-        if t_len <= 0 or n_len <= 0:
-            continue
+    valid_t = sequence_mask(mel_lengths, T)   # (B, T)
+    valid_n = sequence_mask(text_lengths, N)  # (B, N)
 
-        A = alignments[b, :t_len, :n_len].float()
-        A = A / A.sum(dim=-1, keepdim=True).clamp_min(eps)
-        entropy = -(A * torch.log(A.clamp_min(eps))).sum(dim=-1)
-        peak = A.max(dim=-1).values
+    # Padding text positions are zeroed, so normalizing over all N equals
+    # slicing to n_len and normalizing, as the per-sample loop did.
+    A = A * valid_n.unsqueeze(1)
+    A = A / A.sum(dim=-1, keepdim=True).clamp_min(eps)
+    entropy = -(A * torch.log(A.clamp_min(eps))).sum(dim=-1)  # (B, T)
+    peak = A.max(dim=-1).values                                # (B, T)
 
-        mel_pos = torch.arange(t_len, device=A.device, dtype=A.dtype) / max(float(t_len), 1.0)
-        txt_pos = torch.arange(n_len, device=A.device, dtype=A.dtype) / max(float(n_len), 1.0)
-        dist = torch.abs(mel_pos.unsqueeze(1) - txt_pos.unsqueeze(0))
-        band = (dist <= 0.10).to(A.dtype)
-        diag_mass = (A * band).sum(dim=-1)
+    mel_pos = torch.arange(T, device=device, dtype=A.dtype).unsqueeze(0) / mel_lengths.clamp_min(1).unsqueeze(1).to(A.dtype)
+    txt_pos = torch.arange(N, device=device, dtype=A.dtype).unsqueeze(0) / text_lengths.clamp_min(1).unsqueeze(1).to(A.dtype)
+    band = ((mel_pos.unsqueeze(2) - txt_pos.unsqueeze(1)).abs() <= 0.10).to(A.dtype)
+    diag_mass = (A * band).sum(dim=-1)                         # (B, T)
 
-        total_entropy += float(entropy.sum().item())
-        total_peak += float(peak.sum().item())
-        total_diag_mass += float(diag_mass.sum().item())
-        total_frames += t_len
-
-    if total_frames == 0:
+    mask = valid_t.to(A.dtype)
+    frames = float(mask.sum().item())
+    if frames == 0:
         return {
             "attention_entropy": 0.0,
             "attention_peak_mean": 0.0,
@@ -302,9 +296,9 @@ def compute_attention_metrics(alignments: torch.Tensor, text_lengths: torch.Tens
             "attention_sharpness": 0.0,
         }
 
-    attention_entropy = total_entropy / total_frames
-    attention_peak_mean = total_peak / total_frames
-    attention_diag_mass = total_diag_mass / total_frames
+    attention_entropy = float((entropy * mask).sum().item()) / frames
+    attention_peak_mean = float((peak * mask).sum().item()) / frames
+    attention_diag_mass = float((diag_mass * mask).sum().item()) / frames
     attention_sharpness = attention_peak_mean / max(attention_entropy, 1e-8)
     return {
         "attention_entropy": float(attention_entropy),

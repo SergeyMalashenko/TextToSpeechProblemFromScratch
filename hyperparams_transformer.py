@@ -39,7 +39,7 @@ max_decoder_steps = 2000
 # Reduction factor: the decoder predicts this many mel frames per step.
 # Attention cost scales quadratically with the decoder length, so r=2 roughly
 # quarters decoder self-attention work compared to r=1.
-outputs_per_step = 5
+outputs_per_step = 3
 
 # More permissive than 0.9. If synthesis stops too early, increase to 0.8.
 gate_threshold = 0.7
@@ -104,8 +104,8 @@ checkpoint_every_epoch = 25
 # Previous logs showed attn_loss ~= 1e-4 and sharpness ~= 0.10-0.11.
 # Therefore we keep guided attention pressure high for longer instead of
 # decaying it too quickly.
-guided_attn_weight_start = 5.0
-guided_attn_weight_end = 0.5
+guided_attn_weight_start = 2.0
+guided_attn_weight_end = 0.8
 guided_attn_warmup_epochs = 50
 guided_attn_decay_epochs = 300
 

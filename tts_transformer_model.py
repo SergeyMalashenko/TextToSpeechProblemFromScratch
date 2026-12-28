@@ -292,12 +292,24 @@ class RotarySelfAttention(nn.Module):
         inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
+    def _get_cos_sin(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        cache = getattr(self, "_rope_cache", None)
+        if cache is None:
+            cache = {}
+            self._rope_cache = cache
+        key = (seq_len, device, dtype)
+        if key not in cache:
+            positions = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
+            angles = torch.outer(positions, self.inv_freq).to(dtype=dtype)
+            cache[key] = (
+                torch.cos(angles).view(1, 1, seq_len, -1),
+                torch.sin(angles).view(1, 1, seq_len, -1),
+            )
+        return cache[key]
+
     def apply_rope(self, x: torch.Tensor) -> torch.Tensor:
         seq_len = x.size(-2)
-        positions = torch.arange(seq_len, device=x.device, dtype=self.inv_freq.dtype)
-        angles = torch.outer(positions, self.inv_freq).to(dtype=x.dtype)
-        cos = torch.cos(angles).view(1, 1, seq_len, -1)
-        sin = torch.sin(angles).view(1, 1, seq_len, -1)
+        cos, sin = self._get_cos_sin(seq_len, x.device, x.dtype)
 
         x_pair = x.view(*x.shape[:-1], self.head_dim // 2, 2)
         x_even = x_pair[..., 0]
@@ -536,14 +548,17 @@ class TransformerDecoder(nn.Module):
         memory_key_padding_mask = get_mask_from_lengths(text_lengths, max_len=memory.size(1))
 
         cross_attn_last = None
-        for layer in self.layers:
+        last_layer_idx = len(self.layers) - 1
+        for i, layer in enumerate(self.layers):
             x, cross_attn_last = layer(
                 tgt=x,
                 memory=memory,
                 tgt_mask=tgt_mask,
                 tgt_key_padding_mask=tgt_key_padding_mask,
                 memory_key_padding_mask=memory_key_padding_mask,
-                need_attention=not mel_only,
+                # Alignments are read only from the last layer; skipping weight
+                # materialization elsewhere keeps cross-attention on the fast path.
+                need_attention=(not mel_only) and i == last_layer_idx,
             )
 
         mel_outputs = self.mel_projection(x)

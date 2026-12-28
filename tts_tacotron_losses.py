@@ -85,27 +85,17 @@ def guided_attention_loss(
     # T_mel * T_text (or its batch sum) can exceed the FP16 limit of 65504.
     alignments = alignments.float()
     B, T_mel_max, T_text_max = alignments.shape
-    total_loss = alignments.new_tensor(0.0)
-    total_weight = alignments.new_tensor(0.0)
+    device, dtype = alignments.device, alignments.dtype
 
-    for b in range(B):
-        t_len = int(mel_lengths[b].item())
-        n_len = int(text_lengths[b].item())
+    t = torch.arange(T_mel_max, device=device, dtype=dtype)
+    n = torch.arange(T_text_max, device=device, dtype=dtype)
+    t = t.unsqueeze(0) / mel_lengths.clamp_min(1).unsqueeze(1).to(dtype)   # (B, T_mel)
+    n = n.unsqueeze(0) / text_lengths.clamp_min(1).unsqueeze(1).to(dtype)  # (B, T_text)
+    W = 1.0 - torch.exp(-((t.unsqueeze(2) - n.unsqueeze(1)) ** 2) / (2.0 * sigma * sigma))
 
-        if t_len <= 0 or n_len <= 0:
-            continue
-
-        A = alignments[b, :t_len, :n_len]
-        W = guided_attention_map(
-            mel_len=t_len,
-            text_len=n_len,
-            sigma=sigma,
-            device=alignments.device,
-            dtype=alignments.dtype,
-        )
-        total_loss = total_loss + (A * W).sum()
-        total_weight = total_weight + torch.tensor(float(t_len * n_len), device=alignments.device, dtype=alignments.dtype)
-
+    valid = sequence_mask(mel_lengths, T_mel_max).unsqueeze(2) & sequence_mask(text_lengths, T_text_max).unsqueeze(1)
+    total_loss = (alignments * W * valid).sum()
+    total_weight = (mel_lengths * text_lengths).to(dtype).sum()
     return total_loss / total_weight.clamp_min(1.0)
 
 
