@@ -30,7 +30,7 @@ class SmallTransformerTest(unittest.TestCase):
                          TRANSFORMER_FFN_DIM=32, TRANSFORMER_DROPOUT=0.0,
                          TRANSFORMER_LAYERSCALE_INIT=0.1, PRENET_DIMS=[8],
                          POSTNET_EMBED_DIM=8, POSTNET_KERNEL_SIZE=3, POSTNET_N_CONVS=2,
-                         MAX_DECODER_STEPS=4, MAX_TEXT_POSITIONS=32)
+                         MAX_DECODER_STEPS=4, MAX_TEXT_POSITIONS=32, R=1)
         self.context.enter_context(patch.multiple(architecture, **constants))
         torch.manual_seed(123)
         self.model = architecture.TransformerTacotron2()
@@ -158,6 +158,18 @@ class SmallTransformerTest(unittest.TestCase):
         self.assertEqual(before_keys, set(self.model.state_dict()))
         clone = architecture.TransformerTacotron2()
         clone.load_state_dict(self.model.state_dict(), strict=True)
+
+    def test_inference_with_reduction_factor_generates_whole_chunks(self):
+        with patch.multiple(architecture, R=2, MAX_DECODER_STEPS=6):
+            torch.manual_seed(123)
+            model = architecture.TransformerTacotron2()
+            model.eval()
+            out = model.inference(self.batch["text"][:1], self.batch["text_lengths"][:1])
+        frames = out["mel_before"].size(1)
+        self.assertEqual(frames % 2, 0)          # целое число чанков по R кадров
+        self.assertLessEqual(frames, 6)          # бюджет max_decoder_steps — в кадрах
+        self.assertEqual(out["gate"].size(1), frames)
+        self.assertEqual(out["alignments"].size(1), frames)
 
     def test_frozen_components_do_not_update_and_optimizer_covers_every_parameter_once(self):
         for name in component_modules(self.model):
