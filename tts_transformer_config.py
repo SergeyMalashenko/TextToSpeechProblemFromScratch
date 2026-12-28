@@ -86,10 +86,8 @@ class TransformerTacotronConfig:
     max_text_positions: int = field(default_factory=lambda: int(hp_get("max_text_positions", 2048)))
 
     def validate(self) -> None:
-        if self.outputs_per_step != 1:
-            raise ValueError(
-                "This Transformer Tacotron configuration currently supports outputs_per_step=1 only."
-            )
+        if self.outputs_per_step <= 0:
+            raise ValueError("outputs_per_step must be positive.")
 
         if self.transformer_d_model <= 0 or self.transformer_nhead <= 0:
             raise ValueError("Model dimension and number of heads must be positive.")

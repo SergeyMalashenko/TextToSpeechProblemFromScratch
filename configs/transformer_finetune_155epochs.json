@@ -3,18 +3,20 @@
   "batch_size": 48,
   "seed": 42,
   "lr_warmup_epochs": 5,
+
   "guided_attn_weight_start": 2.0,
-  "guided_attn_weight_end": 0.8,
-  "guided_attn_warmup_epochs": 50,
-  "guided_attn_decay_epochs": 300,
+  "guided_attn_weight_end":   0.0,
+  "guided_attn_warmup_epochs":  5,
+  "guided_attn_decay_epochs": 100,
   "guided_attn_sigma": 0.45,
-  "val_every_epoch": 1,
+ 
+  "val_every_epoch": 5,
   "image_every_epoch": 5,
   "sample_every_epoch": 5,
   "checkpoint_every_epoch": 5,
   "optimizer": {
     "name": "adamw",
-    "learning_rate": 3.75e-05,
+    "learning_rate": 1e-04,
     "lr_multipliers": {
       "text_embedding": 1.0,
       "encoder": 1.0,

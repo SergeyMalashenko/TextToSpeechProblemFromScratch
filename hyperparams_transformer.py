@@ -36,6 +36,11 @@ postnet_n_convolutions = 5
 
 max_decoder_steps = 2000
 
+# Reduction factor: the decoder predicts this many mel frames per step.
+# Attention cost scales quadratically with the decoder length, so r=2 roughly
+# quarters decoder self-attention work compared to r=1.
+outputs_per_step = 5
+
 # More permissive than 0.9. If synthesis stops too early, increase to 0.8.
 gate_threshold = 0.7
 

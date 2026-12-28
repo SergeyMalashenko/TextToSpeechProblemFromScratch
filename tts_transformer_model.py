@@ -493,8 +493,8 @@ class TransformerDecoder(nn.Module):
     def __init__(self) -> None:
         super().__init__()
 
-        if R != 1:
-            raise ValueError("This Transformer Tacotron implementation currently supports outputs_per_step=1 only.")
+        if R <= 0:
+            raise ValueError("outputs_per_step must be positive.")
 
         self.prenet = Prenet(N_MELS, PRENET_DIMS)
         self.prenet_proj = nn.Linear(PRENET_DIMS[-1], TRANSFORMER_D_MODEL)
@@ -506,7 +506,7 @@ class TransformerDecoder(nn.Module):
 
         self.layers = nn.ModuleList([TransformerDecoderLayerWithAttention() for _ in range(TRANSFORMER_DECODER_LAYERS)])
 
-        self.mel_projection = nn.Linear(TRANSFORMER_D_MODEL, N_MELS)
+        self.mel_projection = nn.Linear(TRANSFORMER_D_MODEL, N_MELS * R)
         self.gate_projection = nn.Linear(TRANSFORMER_D_MODEL, 1)
 
     def parse_decoder_inputs(self, decoder_inputs: torch.Tensor) -> torch.Tensor:
@@ -517,6 +517,11 @@ class TransformerDecoder(nn.Module):
     def decode(self, decoder_inputs: torch.Tensor, memory: torch.Tensor, text_lengths: torch.Tensor,
                output_lengths: Optional[torch.Tensor] = None, mel_only: bool = False):
         x = self.parse_decoder_inputs(decoder_inputs)
+        target_len = x.size(1)
+        # With reduction factor R, decoder step k consumes the frame at position
+        # k*R, i.e. the GO frame for k=0 and the last frame of chunk k-1 after it.
+        if R > 1:
+            x = x[:, ::R, :]
         x = self.prenet(x)
         x = self.prenet_proj(x)
         x = self.positional_encoding(x)
@@ -525,7 +530,8 @@ class TransformerDecoder(nn.Module):
 
         tgt_key_padding_mask = None
         if output_lengths is not None:
-            tgt_key_padding_mask = get_mask_from_lengths(output_lengths, max_len=x.size(1))
+            step_lengths = (output_lengths + (R - 1)).div(R, rounding_mode="floor")
+            tgt_key_padding_mask = get_mask_from_lengths(step_lengths, max_len=x.size(1))
 
         memory_key_padding_mask = get_mask_from_lengths(text_lengths, max_len=memory.size(1))
 
@@ -541,10 +547,25 @@ class TransformerDecoder(nn.Module):
             )
 
         mel_outputs = self.mel_projection(x)
+        if R > 1:
+            mel_outputs = mel_outputs.view(x.size(0), x.size(1), R, N_MELS).flatten(1, 2)
+        # Training batches are padded to a multiple of R by the collate, so this
+        # slice is a no-op there; inference keeps full chunks instead.
+        if output_lengths is not None and mel_outputs.size(1) > target_len:
+            mel_outputs = mel_outputs[:, :target_len]
         if mel_only:
             return mel_outputs
+
+        # One gate/alignment row per decoder step; expand back to frame resolution
+        # so losses and metrics keep working on mel-frame lengths.
         gate_outputs = self.gate_projection(x).squeeze(-1)
         alignments = cross_attn_last.mean(dim=1)
+        if R > 1:
+            gate_outputs = gate_outputs.repeat_interleave(R, dim=1)
+            alignments = alignments.repeat_interleave(R, dim=1)
+        if output_lengths is not None and gate_outputs.size(1) > target_len:
+            gate_outputs = gate_outputs[:, :target_len]
+            alignments = alignments[:, :target_len]
 
         return (
             mel_outputs,
@@ -565,7 +586,11 @@ class TransformerDecoder(nn.Module):
         generated, gates, alignment_history = [], [], []
         finished = torch.zeros(bsz, dtype=torch.bool, device=device)
 
-        for _ in range(MAX_DECODER_STEPS):
+        # MAX_DECODER_STEPS is a frame budget; each iteration generates R frames.
+        # Appending the whole chunk keeps the stride pattern in decode(): the next
+        # step consumes the last frame of the previous chunk.
+        max_chunks = max(1, MAX_DECODER_STEPS // R)
+        for _ in range(max_chunks):
             mel_seq, gate_seq, align_seq = self.decode(
                 decoder_inputs=decoder_inputs,
                 memory=memory,
@@ -573,16 +598,16 @@ class TransformerDecoder(nn.Module):
                 output_lengths=None,
             )
 
-            mel_last = mel_seq[:, -1:, :]
+            mel_chunk = mel_seq[:, -R:, :]
             gate_last = gate_seq[:, -1]
-            align_last = align_seq[:, -1:, :]
+            align_chunk = align_seq[:, -R:, :]
 
-            generated.append(mel_last)
-            gates.append(gate_last.unsqueeze(1))
-            alignment_history.append(align_last)
+            generated.append(mel_chunk)
+            gates.append(gate_last.unsqueeze(1).repeat(1, R))
+            alignment_history.append(align_chunk)
 
             finished = finished | (torch.sigmoid(gate_last) > GATE_THRESHOLD)
-            decoder_inputs = torch.cat([decoder_inputs, mel_last], dim=1)
+            decoder_inputs = torch.cat([decoder_inputs, mel_chunk], dim=1)
 
             if bool(finished.all()):
                 break
