@@ -7,6 +7,7 @@ import math
 import copy
 import hashlib
 import json
+from functools import partial
 from dataclasses import asdict
 from collections import defaultdict
 from datetime import datetime
@@ -771,7 +772,7 @@ def main() -> None:
             generator=make_torch_generator(seed),
             num_workers=hp.num_workers,
             pin_memory=torch.cuda.is_available(),
-            collate_fn=collate_fn_tacotron,
+            collate_fn=partial(collate_fn_tacotron, outputs_per_step=int(hp.outputs_per_step)),
             worker_init_fn=seed_worker,
         )
     else:
@@ -780,7 +781,7 @@ def main() -> None:
             train_dataset,
             batch_size=int(hp.batch_size),
             shuffle=True,
-            collate_fn=collate_fn_tacotron,
+            collate_fn=partial(collate_fn_tacotron, outputs_per_step=int(hp.outputs_per_step)),
             drop_last=False,
             num_workers=get_num_workers(),
             pin_memory=bool(hp_get("pin_memory", torch.cuda.is_available())),
@@ -792,7 +793,7 @@ def main() -> None:
         val_dataset,
         batch_size=int(hp.batch_size),
         shuffle=False,
-        collate_fn=collate_fn_tacotron,
+        collate_fn=partial(collate_fn_tacotron, outputs_per_step=int(hp.outputs_per_step)),
         drop_last=False,
         num_workers=max(0, get_num_workers() // 2),
         pin_memory=bool(hp_get("pin_memory", torch.cuda.is_available())),

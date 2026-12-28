@@ -612,9 +612,9 @@ class TransformerDecoder(nn.Module):
             if bool(finished.all()):
                 break
 
-        mel_outputs = torch.cat(generated, dim=1)
-        gate_outputs = torch.cat(gates, dim=1)
-        alignments = torch.cat(alignment_history, dim=1)
+        mel_outputs = torch.cat(generated, dim=1)[:, :MAX_DECODER_STEPS]
+        gate_outputs = torch.cat(gates, dim=1)[:, :MAX_DECODER_STEPS]
+        alignments = torch.cat(alignment_history, dim=1)[:, :MAX_DECODER_STEPS]
 
         return mel_outputs, gate_outputs, alignments
 

@@ -715,7 +715,9 @@ class HiFiGANDataset(BaseTTSDataset):
 # Collate functions
 # =============================================================================
 
-def collate_fn_tacotron(batch: List[Mapping[str, Any]]) -> Dict[str, torch.Tensor]:
+def collate_fn_tacotron(
+    batch: List[Mapping[str, Any]], *, outputs_per_step: int | None = None,
+) -> Dict[str, torch.Tensor]:
     if len(batch) == 0:
         raise ValueError("Empty batch")
     if not isinstance(batch[0], Mapping):
@@ -726,7 +728,9 @@ def collate_fn_tacotron(batch: List[Mapping[str, Any]]) -> Dict[str, torch.Tenso
     text_lengths = np.asarray([int(x["text_length"]) for x in batch], dtype=np.int64)
     mel_lengths = np.asarray([int(x["mel_length"]) for x in batch], dtype=np.int64)
 
-    r = get_outputs_per_step()
+    r = get_outputs_per_step() if outputs_per_step is None else outputs_per_step
+    if r <= 0:
+        raise ValueError("outputs_per_step must be positive")
     max_mel_len = max(int(x["mel_length"]) for x in batch)
     max_mel_len = pad_length_to_multiple(max_mel_len, r)
 
