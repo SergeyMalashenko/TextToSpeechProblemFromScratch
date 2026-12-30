@@ -45,9 +45,9 @@ outputs_per_step = 3
 gate_threshold = 0.6
 
 transformer_d_model = 256
-transformer_nhead = 2
-transformer_encoder_layers = 4
-transformer_decoder_layers = 4
+transformer_nhead = 4
+transformer_encoder_layers = 3
+transformer_decoder_layers = 3
 transformer_ffn_dim = 1024
 transformer_dropout = 0.1
 transformer_ffn_type = "swiglu"
