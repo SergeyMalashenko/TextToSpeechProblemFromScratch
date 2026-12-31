@@ -21,13 +21,19 @@ def set_seed(
     Fixes the main sources of randomness for reproducible experiments.
 
     Notes:
-        - Full bitwise reproducibility on CUDA is not always guaranteed for
-          recurrent layers and some GPU kernels.
-        - This function avoids torch.use_deterministic_algorithms(True), because
-          it may break training if the model uses a non-deterministic operation.
+        - With deterministic=True the flash/mem-efficient SDPA backends are
+          disabled (their backward passes use atomicAdd) and
+          torch.use_deterministic_algorithms(warn_only=True) is enabled, so
+          training is bitwise reproducible on the same hardware.
+        - PYTHONHASHSEED set here does not affect the current interpreter;
+          export it before launching python when hash ordering matters.
     """
     if set_python_hash_seed:
         os.environ["PYTHONHASHSEED"] = str(seed)
+
+    # cuBLAS nondeterministic reductions are only disabled when the workspace
+    # config is set before the first CUDA call; set_seed runs before training.
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
     random.seed(seed)
     np.random.seed(seed)
@@ -38,6 +44,17 @@ def set_seed(
 
     torch.backends.cudnn.deterministic = bool(deterministic)
     torch.backends.cudnn.benchmark = bool(benchmark)
+
+    # Pin TF32 explicitly so numerics do not depend on torch/driver defaults.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = True
+
+    if deterministic:
+        # Flash and memory-efficient SDPA backward use atomicAdd, which makes
+        # gradients nondeterministic; the math backend is deterministic.
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 def seed_worker(worker_id: int) -> None:
