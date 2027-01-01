@@ -74,7 +74,7 @@ TRANSFORMER_FFN_TYPE = hp_get("transformer_ffn_type", "swiglu")
 TRANSFORMER_POSITIONAL_ENCODING = hp_get("transformer_positional_encoding", "sinusoidal")
 TRANSFORMER_DROPOUT = hp_get("transformer_dropout", 0.1)
 TRANSFORMER_LAYERSCALE_INIT = hp_get("transformer_layerscale_init", 0.0)
-GUIDED_ATTN_LAST_N_LAYERS = hp_get("guided_attn_last_n_layers", 1)
+GUIDED_ATTN_LAYER_WEIGHTS = hp_get("guided_attn_layer_weights", None)
 
 # RoPE positional encoding experiment note:
 # The run looked better with softer guided-attention pressure:
@@ -519,6 +519,21 @@ class TransformerDecoder(nn.Module):
 
         self.layers = nn.ModuleList([TransformerDecoderLayerWithAttention() for _ in range(TRANSFORMER_DECODER_LAYERS)])
 
+        # Decoder layers that receive the guided attention loss. None means
+        # the legacy behavior (last layer only, reported as `alignments`).
+        self.guided_attn_layer_idx = None
+        if GUIDED_ATTN_LAYER_WEIGHTS is not None:
+            if len(GUIDED_ATTN_LAYER_WEIGHTS) != len(self.layers):
+                raise ValueError(
+                    f"guided_attn_layer_weights has {len(GUIDED_ATTN_LAYER_WEIGHTS)} entries, "
+                    f"but the decoder has {len(self.layers)} layers."
+                )
+            selected = [i for i, w in enumerate(GUIDED_ATTN_LAYER_WEIGHTS) if w != 0]
+            if not selected:
+                raise ValueError("guided_attn_layer_weights must have at least one nonzero weight.")
+            if selected != [len(self.layers) - 1]:
+                self.guided_attn_layer_idx = selected
+
         self.mel_projection = nn.Linear(TRANSFORMER_D_MODEL, N_MELS * R)
         self.gate_projection = nn.Linear(TRANSFORMER_D_MODEL, 1)
 
@@ -550,9 +565,12 @@ class TransformerDecoder(nn.Module):
 
         cross_attn_last = None
         last_layer_idx = len(self.layers) - 1
-        n_attn_layers = min(GUIDED_ATTN_LAST_N_LAYERS, len(self.layers))
-        attn_from_idx = last_layer_idx - (n_attn_layers - 1)
-        cross_attn_layers = [] if n_attn_layers > 1 else None
+        # The last layer always reports alignments (losses/metrics/inference);
+        # the guided loss layers are materialized on top of that.
+        guided_idx = self.guided_attn_layer_idx
+        attn_needed = set(guided_idx) if guided_idx is not None else set()
+        attn_needed.add(last_layer_idx)
+        cross_attn_layers = [] if guided_idx is not None else None
         for i, layer in enumerate(self.layers):
             x, cross_attn_last = layer(
                 tgt=x,
@@ -560,11 +578,12 @@ class TransformerDecoder(nn.Module):
                 tgt_mask=tgt_mask,
                 tgt_key_padding_mask=tgt_key_padding_mask,
                 memory_key_padding_mask=memory_key_padding_mask,
-                # Alignments are read from the last n_attn_layers layers; skipping
-                # weight materialization elsewhere keeps cross-attention on the fast path.
-                need_attention=(not mel_only) and i >= attn_from_idx,
+                # Alignments are read only from the layers that need them;
+                # skipping weight materialization elsewhere keeps
+                # cross-attention on the fast path.
+                need_attention=(not mel_only) and i in attn_needed,
             )
-            if cross_attn_layers is not None and i >= attn_from_idx:
+            if cross_attn_layers is not None and guided_idx is not None and i in guided_idx:
                 cross_attn_layers.append(cross_attn_last)
 
         mel_outputs = self.mel_projection(x)

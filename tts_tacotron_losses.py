@@ -105,11 +105,18 @@ class Tacotron2Loss(nn.Module):
         gate_pos_weight: float = 5.0,
         guided_attn_weight: float = 1.0,
         guided_attn_sigma: float = 0.4,
+        guided_attn_layer_weights=None,
     ) -> None:
         super().__init__()
         self.gate_pos_weight = gate_pos_weight
         self.guided_attn_weight = guided_attn_weight
         self.guided_attn_sigma = guided_attn_sigma
+        # One weight per guided decoder layer (nonzero entries of
+        # hp.guided_attn_layer_weights), normalized in forward().
+        self.guided_attn_layer_weights = (
+            [float(w) for w in guided_attn_layer_weights if w != 0]
+            if guided_attn_layer_weights is not None else None
+        )
 
     def forward(
         self,
@@ -138,8 +145,8 @@ class Tacotron2Loss(nn.Module):
 
         alignments_layers = outputs.get("alignments_layers")
         if alignments_layers is not None:
-            # (L, B, T, T_text): average the guided loss over the last decoder layers.
-            attn_loss = torch.stack([
+            # (L, B, T, T_text): weighted average over the guided decoder layers.
+            layer_losses = [
                 guided_attention_loss(
                     alignments=layer_alignments,
                     text_lengths=text_lengths,
@@ -147,7 +154,12 @@ class Tacotron2Loss(nn.Module):
                     sigma=self.guided_attn_sigma,
                 )
                 for layer_alignments in alignments_layers
-            ]).mean()
+            ]
+            weights = self.guided_attn_layer_weights
+            if weights is None or len(weights) != len(layer_losses):
+                weights = [1.0] * len(layer_losses)
+            norm = sum(weights)
+            attn_loss = sum(w * layer_loss for w, layer_loss in zip(weights, layer_losses)) / norm
         else:
             attn_loss = guided_attention_loss(
                 alignments=alignments,

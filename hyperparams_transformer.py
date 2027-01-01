@@ -112,8 +112,14 @@ guided_attn_decay_epochs = 300
 # Softer diagonal corridor for Transformer attention.
 guided_attn_sigma = 0.45
 
-# Guided attention loss is applied to the last N decoder layers (averaged).
-guided_attn_last_n_layers = 2
+# Guided attention loss per decoder layer: one weight per layer, the length
+# must equal transformer_decoder_layers. None (or key omitted) means the
+# legacy behavior — last layer only. Examples for 4 layers:
+#   [0, 0, 0, 1]  last layer only (same as legacy)
+#   [0, 0, 1, 1]  last two layers (current experiment)
+#   [1, 1, 1, 1]  all layers
+#   [0, 0, 0.5, 1.0]  weighted mix (weights are normalized before averaging)
+guided_attn_layer_weights = [0.0, 0.0, 1.0, 1.0]
 
 
 # =============================================================================

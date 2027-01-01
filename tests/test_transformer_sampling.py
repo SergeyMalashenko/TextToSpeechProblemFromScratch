@@ -30,7 +30,8 @@ class SmallTransformerTest(unittest.TestCase):
                          TRANSFORMER_FFN_DIM=32, TRANSFORMER_DROPOUT=0.0,
                          TRANSFORMER_LAYERSCALE_INIT=0.1, PRENET_DIMS=[8],
                          POSTNET_EMBED_DIM=8, POSTNET_KERNEL_SIZE=3, POSTNET_N_CONVS=2,
-                         MAX_DECODER_STEPS=4, MAX_TEXT_POSITIONS=32, R=1)
+                         MAX_DECODER_STEPS=4, MAX_TEXT_POSITIONS=32, R=1,
+                         GUIDED_ATTN_LAYER_WEIGHTS=None)
         self.context.enter_context(patch.multiple(architecture, **constants))
         torch.manual_seed(123)
         self.model = architecture.TransformerTacotron2()

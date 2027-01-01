@@ -812,6 +812,7 @@ def main() -> None:
         gate_pos_weight=get_gate_pos_weight(),
         guided_attn_weight=float(hp_get("guided_attn_weight_start", 2.0)),
         guided_attn_sigma=get_guided_attn_sigma(),
+        guided_attn_layer_weights=hp_get("guided_attn_layer_weights", None),
     ).to(device)
 
     guided_attn_scheduler = GuidedAttentionScheduler()
