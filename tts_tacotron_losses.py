@@ -136,12 +136,25 @@ class Tacotron2Loss(nn.Module):
             pos_weight_value=self.gate_pos_weight,
         )
 
-        attn_loss = guided_attention_loss(
-            alignments=alignments,
-            text_lengths=text_lengths,
-            mel_lengths=output_lengths,
-            sigma=self.guided_attn_sigma,
-        )
+        alignments_layers = outputs.get("alignments_layers")
+        if alignments_layers is not None:
+            # (L, B, T, T_text): average the guided loss over the last decoder layers.
+            attn_loss = torch.stack([
+                guided_attention_loss(
+                    alignments=layer_alignments,
+                    text_lengths=text_lengths,
+                    mel_lengths=output_lengths,
+                    sigma=self.guided_attn_sigma,
+                )
+                for layer_alignments in alignments_layers
+            ]).mean()
+        else:
+            attn_loss = guided_attention_loss(
+                alignments=alignments,
+                text_lengths=text_lengths,
+                mel_lengths=output_lengths,
+                sigma=self.guided_attn_sigma,
+            )
 
         total_loss = mel_loss + gate_loss + self.guided_attn_weight * attn_loss
 

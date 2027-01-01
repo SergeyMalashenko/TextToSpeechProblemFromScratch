@@ -46,8 +46,8 @@ gate_threshold = 0.6
 
 transformer_d_model = 256
 transformer_nhead = 4
-transformer_encoder_layers = 3
-transformer_decoder_layers = 3
+transformer_encoder_layers = 4
+transformer_decoder_layers = 4
 transformer_ffn_dim = 1024
 transformer_dropout = 0.1
 transformer_ffn_type = "swiglu"
@@ -111,6 +111,9 @@ guided_attn_decay_epochs = 300
 
 # Softer diagonal corridor for Transformer attention.
 guided_attn_sigma = 0.45
+
+# Guided attention loss is applied to the last N decoder layers (averaged).
+guided_attn_last_n_layers = 2
 
 
 # =============================================================================

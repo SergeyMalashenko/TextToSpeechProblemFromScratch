@@ -53,8 +53,10 @@ class SmallTransformerTest(unittest.TestCase):
         torch.manual_seed(8)
         b = self.batch
         memory = self.model.encoder(self.model.embedding(b["text"]), b["text_lengths"])
-        mel, gate, alignments = self.model.decoder(memory, b["mel_input"], b["text_lengths"], b["output_lengths"])
+        mel, gate, alignments, alignments_layers = self.model.decoder(memory, b["mel_input"], b["text_lengths"], b["output_lengths"])
         expected = dict(mel_before=mel, mel_after=mel + self.model.postnet(mel), gate=gate, alignments=alignments)
+        if alignments_layers is not None:
+            expected["alignments_layers"] = alignments_layers
         calls = []
         handle = self.model.decoder.register_forward_hook(lambda *args: calls.append(1))
         self.addCleanup(handle.remove)

@@ -74,6 +74,7 @@ TRANSFORMER_FFN_TYPE = hp_get("transformer_ffn_type", "swiglu")
 TRANSFORMER_POSITIONAL_ENCODING = hp_get("transformer_positional_encoding", "sinusoidal")
 TRANSFORMER_DROPOUT = hp_get("transformer_dropout", 0.1)
 TRANSFORMER_LAYERSCALE_INIT = hp_get("transformer_layerscale_init", 0.0)
+GUIDED_ATTN_LAST_N_LAYERS = hp_get("guided_attn_last_n_layers", 1)
 
 # RoPE positional encoding experiment note:
 # The run looked better with softer guided-attention pressure:
@@ -549,6 +550,9 @@ class TransformerDecoder(nn.Module):
 
         cross_attn_last = None
         last_layer_idx = len(self.layers) - 1
+        n_attn_layers = min(GUIDED_ATTN_LAST_N_LAYERS, len(self.layers))
+        attn_from_idx = last_layer_idx - (n_attn_layers - 1)
+        cross_attn_layers = [] if n_attn_layers > 1 else None
         for i, layer in enumerate(self.layers):
             x, cross_attn_last = layer(
                 tgt=x,
@@ -556,10 +560,12 @@ class TransformerDecoder(nn.Module):
                 tgt_mask=tgt_mask,
                 tgt_key_padding_mask=tgt_key_padding_mask,
                 memory_key_padding_mask=memory_key_padding_mask,
-                # Alignments are read only from the last layer; skipping weight
-                # materialization elsewhere keeps cross-attention on the fast path.
-                need_attention=(not mel_only) and i == last_layer_idx,
+                # Alignments are read from the last n_attn_layers layers; skipping
+                # weight materialization elsewhere keeps cross-attention on the fast path.
+                need_attention=(not mel_only) and i >= attn_from_idx,
             )
+            if cross_attn_layers is not None and i >= attn_from_idx:
+                cross_attn_layers.append(cross_attn_last)
 
         mel_outputs = self.mel_projection(x)
         if R > 1:
@@ -575,17 +581,27 @@ class TransformerDecoder(nn.Module):
         # so losses and metrics keep working on mel-frame lengths.
         gate_outputs = self.gate_projection(x).squeeze(-1)
         alignments = cross_attn_last.mean(dim=1)
+        if cross_attn_layers is not None:
+            alignments_layers = torch.stack(
+                [layer_attn.mean(dim=1) for layer_attn in cross_attn_layers], dim=0)
+        else:
+            alignments_layers = None
         if R > 1:
             gate_outputs = gate_outputs.repeat_interleave(R, dim=1)
             alignments = alignments.repeat_interleave(R, dim=1)
+            if alignments_layers is not None:
+                alignments_layers = alignments_layers.repeat_interleave(R, dim=2)
         if output_lengths is not None and gate_outputs.size(1) > target_len:
             gate_outputs = gate_outputs[:, :target_len]
             alignments = alignments[:, :target_len]
+            if alignments_layers is not None:
+                alignments_layers = alignments_layers[:, :, :target_len]
 
         return (
             mel_outputs,
             gate_outputs,
             alignments,
+            alignments_layers,
         )
 
     def forward(self, memory: torch.Tensor, mel_input: torch.Tensor, text_lengths: torch.Tensor,
@@ -606,7 +622,7 @@ class TransformerDecoder(nn.Module):
         # step consumes the last frame of the previous chunk.
         max_chunks = max(1, MAX_DECODER_STEPS // R)
         for _ in range(max_chunks):
-            mel_seq, gate_seq, align_seq = self.decode(
+            mel_seq, gate_seq, align_seq, _ = self.decode(
                 decoder_inputs=decoder_inputs,
                 memory=memory,
                 text_lengths=text_lengths,
@@ -678,7 +694,7 @@ class TransformerTacotron2(nn.Module):
                     mel_input, first_mel, output_lengths, teacher_forcing_ratio,
                 )
 
-        mel_before, gate, alignments = self.decoder(
+        mel_before, gate, alignments, alignments_layers = self.decoder(
             memory=memory,
             mel_input=decoder_input,
             text_lengths=text_lengths,
@@ -691,6 +707,8 @@ class TransformerTacotron2(nn.Module):
             "gate": gate,
             "alignments": alignments,
         }
+        if alignments_layers is not None:
+            outputs["alignments_layers"] = alignments_layers
         if return_sampling_stats:
             if not use_sampling:
                 lengths = output_lengths if output_lengths is not None else mel_input.new_full(
